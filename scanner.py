@@ -30,11 +30,16 @@ USE_SQ = True     # Squeeze filter
 EXT = 3.0         # Max ATR from EMA20
 
 SEND_EXIT = True  # خلها False إذا ما تبغى تنبيه الخروج
+EARLY = True        # ⚡ دخول مبكر (شروط أخف، بدون شرط المتوسطات)
+EARLY_VM = 1.5      # فوليوم الدخول المبكر: 1.5 ضعف المتوسط
+EARLY_COOLDOWN = 60 # دقائق: ما يكرر المبكر لنفس السهم خلال ساعة
+MIN_STOP_PCT = 1.5  # تجاهل الأسهم البطيئة: لازم مسافة الوقف 1.5% من السعر على الأقل
 
 # ===== البحث عن الأسهم =====
 MAX_PRICE = 10.0       # أعلى سعر
 MIN_PRICE = 0.0        # أقل سعر
 MIN_AVG_VOL = 100_000  # أقل متوسط فوليوم يومي (3 شهور) عشان يدخل البحث
+MOVERS_MIN_VOL = 100_000  # الأسهم المتحركة اليوم: أقل فوليوم اليوم
 MAX_PAGES = 12         # كل صفحة 250 سهم
 
 INTERVAL = "5m"
@@ -144,6 +149,8 @@ def engine(df):
     c4 = (o - pe20) <= EXT * pa
     c5 = gt(r, 55) & gt(RSI_MAX, r)
     en = c1 & c2 & c3 & c4 & c5 & sq
+    early = (gt(c, hh) & gt(v, va * EARLY_VM) & (rg > pa) & ((c - l) / rg >= 0.6)
+             & gt(c, e20) & gt(RSI_MAX, r))
 
     uw = h - np.maximum(o, c)
     d1 = (uw >= rg / 2) & gt(v, va * 1.5)
@@ -178,7 +185,7 @@ def engine(df):
             ep, rk = c[i], a[i] * TM
             tr = c[i] - rk
         TR[i], EP[i], RK[i] = tr, ep, rk
-    return L, X, TR, EP, RK, c
+    return L, X, TR, EP, RK, c, early, a
 
 
 # ===== تيليجرام =====
@@ -191,11 +198,12 @@ def fmt(x):
 def send_ntfy(text):
     title, _, body = text.partition("\n")
     msg = {"topic": NTFY, "title": title, "message": body,
-           "priority": 5 if "دخول" in title else 3,
-           "tags": ["green_circle" if "دخول" in title else "red_circle"]}
+           "priority": 5 if "دخول" in title else 3}
     if "https://" in body:
-        rest, _, url = body.rpartition("\n")
-        msg["message"], msg["click"] = rest, url.strip()
+        url = body.rsplit("\n", 1)[-1].strip()
+        msg["click"] = url
+        msg["actions"] = [{"action": "view", "label": "📈 افتح الشارت",
+                           "url": url, "clear": False}]
     for _ in range(3):
         try:
             res = requests.post("https://ntfy.sh/", json=msg, timeout=20)
@@ -309,17 +317,46 @@ def screen_universe():
     return out
 
 
+def screen_movers():
+    """الأسهم اللي تتحرك اليوم (حتى لو طارت فوق 10 أو فوليومها العادي قليل)"""
+    import yfinance as yf
+    from yfinance import EquityQuery as Q
+    q = Q("and", [
+        Q("eq", ["region", "us"]),
+        Q("is-in", ["exchange", "NMS", "NYQ", "ASE", "NGM", "NCM", "PCX"]),
+        Q("gt", ["intradayprice", MIN_PRICE]),
+        Q("lt", ["intradayprice", MAX_PRICE * 5]),
+        Q("gt", ["dayvolume", MOVERS_MIN_VOL]),
+    ])
+    out = []
+    for field in ("percentchange", "dayvolume"):
+        try:
+            res = yf.screen(q, sortField=field, sortAsc=False, size=250)
+            for row in res.get("quotes", []):
+                sym = row.get("symbol")
+                if sym and sym not in out:
+                    out.append(sym)
+        except Exception as e:
+            print("movers error:", e)
+    return out
+
+
 _UNIVERSE = {"t": 0, "list": []}
 
 
 def universe():
-    # نحدّث قائمة الأسهم كل ساعة بس
+    # القائمة الأساسية كل ساعة، والأسهم المتحركة كل فحص
     if time.time() - _UNIVERSE["t"] > 3600 or not _UNIVERSE["list"]:
         lst = screen_universe()
         if lst:
             _UNIVERSE["list"], _UNIVERSE["t"] = lst, time.time()
-        print("universe:", len(_UNIVERSE["list"]))
-    return list(_UNIVERSE["list"])
+    out = list(_UNIVERSE["list"])
+    movers = screen_movers()
+    for t in movers:
+        if t not in out:
+            out.append(t)
+    print("universe:", len(_UNIVERSE["list"]), "movers:", len(movers), "total:", len(out))
+    return out
 
 
 def download(tickers):
@@ -368,7 +405,7 @@ def scan():
         df, idx = df[closed], idx[closed]
         if len(df) < 60:
             continue
-        L, X, TR, EP, RK, C = engine(df)
+        L, X, TR, EP, RK, C, E, A = engine(df)
         since = pd.Timestamp(state.get(t, default_from))
         if since.tzinfo is None:
             since = since.tz_localize("UTC")
@@ -378,6 +415,22 @@ def scan():
             before = C[i - 1] if i > 0 else C[i]
             if not (MIN_PRICE < before < MAX_PRICE):
                 continue
+            if EARLY and E[i] and not L[i]:
+                rk = A[i] * TM
+                last_e = state.get(t + "|early")
+                cool = (last_e is None or
+                        idx[i] - pd.Timestamp(last_e) >= pd.Timedelta(minutes=EARLY_COOLDOWN))
+                if rk / C[i] * 100 >= MIN_STOP_PCT and cool:
+                    send(f"⚡ دخول مبكر {t}\n"
+                         f"السعر: {fmt(C[i])}\n"
+                         f"ه1: {fmt(C[i] + rk)}\n"
+                         f"ه2: {fmt(C[i] + 2 * rk)}\n"
+                         f"وقف: {fmt(C[i] - rk)}\n"
+                         f"شمعة {when} نيويورك (5د)\n{chart}")
+                    state[t + "|early"] = idx[i].tz_convert("UTC").isoformat()
+                    sent += 1
+            if L[i] and RK[i] / C[i] * 100 < MIN_STOP_PCT:
+                continue   # سهم بطيء (حركته أقل من اللازم)
             if L[i]:
                 send(f"🟢 دخول {t}\n"
                      f"السعر: {fmt(C[i])}\n"
@@ -386,7 +439,7 @@ def scan():
                      f"وقف: {fmt(TR[i])}\n"
                      f"شمعة {when} نيويورك (5د)\n{chart}")
                 sent += 1
-            elif X[i] and SEND_EXIT:
+            elif X[i] and SEND_EXIT and RK[i] / EP[i] * 100 >= MIN_STOP_PCT:
                 send(f"🔴 خروج {t}\nالسعر: {fmt(C[i])}\n"
                      f"شمعة {when} نيويورك (5د)\n{chart}")
                 sent += 1
