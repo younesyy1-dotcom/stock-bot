@@ -185,7 +185,7 @@ def engine(df):
             ep, rk = c[i], a[i] * TM
             tr = c[i] - rk
         TR[i], EP[i], RK[i] = tr, ep, rk
-    return L, X, TR, EP, RK, c, early, a
+    return L, X, TR, EP, RK, c, early, a, e20
 
 
 # ===== تيليجرام =====
@@ -405,7 +405,7 @@ def scan():
         df, idx = df[closed], idx[closed]
         if len(df) < 60:
             continue
-        L, X, TR, EP, RK, C, E, A = engine(df)
+        L, X, TR, EP, RK, C, E, A, E20 = engine(df)
         since = pd.Timestamp(state.get(t, default_from))
         if since.tzinfo is None:
             since = since.tz_localize("UTC")
@@ -428,7 +428,16 @@ def scan():
                          f"وقف: {fmt(C[i] - rk)}\n"
                          f"شمعة {when} نيويورك (5د)\n{chart}")
                     state[t + "|early"] = idx[i].tz_convert("UTC").isoformat()
+                    state[t + "|eopen"] = float(C[i] - rk)   # وقف الدخول المبكر
                     sent += 1
+            elif t + "|eopen" in state and not L[i]:
+                # خروج الدخول المبكر: قفل تحت الوقف أو تحت متوسط 20
+                if C[i] < state[t + "|eopen"] or C[i] < E20[i]:
+                    if SEND_EXIT:
+                        send(f"🔴 خروج {t} (من الدخول المبكر)\nالسعر: {fmt(C[i])}\n"
+                             f"شمعة {when} نيويورك (5د)\n{chart}")
+                        sent += 1
+                    del state[t + "|eopen"]
             if L[i] and RK[i] / C[i] * 100 < MIN_STOP_PCT:
                 continue   # سهم بطيء (حركته أقل من اللازم)
             if L[i]:
@@ -438,14 +447,20 @@ def scan():
                      f"ه2: {fmt(EP[i] + 2 * RK[i])}\n"
                      f"وقف: {fmt(TR[i])}\n"
                      f"شمعة {when} نيويورك (5د)\n{chart}")
+                state[t + "|open"] = idx[i].tz_convert("UTC").isoformat()
+                state.pop(t + "|eopen", None)
                 sent += 1
-            elif X[i] and SEND_EXIT and RK[i] / EP[i] * 100 >= MIN_STOP_PCT:
+            elif X[i] and t + "|open" in state:
+                del state[t + "|open"]
+                if not SEND_EXIT:
+                    continue
                 send(f"🔴 خروج {t}\nالسعر: {fmt(C[i])}\n"
                      f"شمعة {when} نيويورك (5د)\n{chart}")
                 sent += 1
         state[t] = idx[-1].tz_convert("UTC").isoformat()
     cutoff = (now - dt.timedelta(days=3)).isoformat()
-    state = {k: v for k, v in state.items() if v >= cutoff}
+    state = {k: v for k, v in state.items()
+             if not isinstance(v, str) or v >= cutoff}
     save_state(state)
     print(f"{now:%H:%M} UTC  فحص {len(tickers)} سهم  أرسل {sent} تنبيه")
 
