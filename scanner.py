@@ -5,6 +5,7 @@
   💧 سيولة داخلة   : فوليوم الشمعة 3x متوسط السهم والسعر طالع، قبل الكسر
   🔥 بداية انفجار  : فوليوم 5x + طلوع 3% أو أكثر + كسر أعلى سعر آخر ساعة
   📦 نهاية التجميع : سهم تجمّع بهدوء 3 ساعات (شراء أكثر من بيع) وبدأ يطلع منها
+  🎯 رادار الشمعة  : نفس مؤشر Early Candle Ignition Radar (تجميع ضيق + فوليوم + بداية كسر)
   🚀 تحرّك         : أي سهم يطلع 3% أو أكثر خلال 15 دقيقة
   🔴 خروج          : بس للأسهم اللي جاك عليها 🔥 أو 📦، لو قفلت تحت الوقف
 
@@ -40,6 +41,17 @@ ACC_BARS = 36           # 📦 طول التجميع (36 شمعة = 3 ساعات
 ACC_WIDTH = 8.0         # 📦 عرض منطقة التجميع ما يتعدى 8 أضعاف متوسط حجم الشمعة
 ACC_RATIO = 1.2         # 📦 فوليوم الشموع الخضراء أكبر من الحمراء بـ20% (شراء هادي)
 ACC_RVOL = 2.0          # 📦 فوليوم شمعة الكسر ضعف المتوسط
+RADAR = True            # 🎯 رادار بداية الشمعة (نفس مؤشر Early Candle Ignition Radar)
+R_LEN = 12              # طول نطاق التجميع السابق
+R_MAX_RANGE = 2.8       # أقصى اتساع لنطاق التجميع % (المؤشر يضربه في 1.35)
+R_VOL_LEN = 20          # فترة متوسط الفوليوم
+R_VOL_MULT = 1.5        # مضاعف بداية الفوليوم
+R_MAX_LIVE = 2.2        # أقصى امتداد للشمعة في بدايتها %
+R_STOP = 1.5            # وقف الخسارة %
+R_COOLDOWN_MIN = 30     # ما يعيد الرادار لنفس السهم خلال 30 دقيقة
+REV = True              # 🔄 ارتداد من قاع بطلب قوي
+REV_DROP = 8.0          # كان نازل 8% أو أكثر آخر ساعتين
+REV_RVOL = 3.0          # فوليوم شمعة الارتداد 3x
 MOVE = True             # 🚀 أي سهم يتحرك
 MOVE_PCT = 3.0          # 🚀 طلوع 3% أو أكثر خلال آخر 15 دقيقة (3 شموع)
 MOVE_MIN_VOL = 5_000    # 🚀 أقل فوليوم للشمعة (عشان صفقة وحدة ما تحرّك السهم)
@@ -73,7 +85,7 @@ def fmt(x):
 def send_ntfy(text):
     title, _, body = text.partition("\n")
     msg = {"topic": NTFY, "title": title, "message": body,
-           "priority": 5 if ("🔥" in title or "🔴" in title or "📦" in title or "🚀" in title) else 3}
+           "priority": 5 if ("🔄" in title or "🎯" in title or "🔥" in title or "🔴" in title or "📦" in title or "🚀" in title) else 3}
     if "https://" in body:
         url = body.rsplit("\n", 1)[-1].strip()
         msg["click"] = url
@@ -294,6 +306,50 @@ def check(df, k):
     return None, info
 
 
+def radar_check(df, k):
+    """نسخة مطابقة لمؤشر Early Candle Ignition Radar"""
+    if k < max(R_LEN, R_VOL_LEN) + 1:
+        return None
+    o, h, l, c = (float(df[x].iloc[k]) for x in ("Open", "High", "Low", "Close"))
+    vol = np.nan_to_num(df["Volume"].to_numpy(float))
+    v, v1 = vol[k], vol[k - 1]
+    pc = float(df["Close"].iloc[k - 1])
+    if not (MIN_PRICE < pc < MAX_PRICE):
+        return None
+    rh = float(df["High"].iloc[k - R_LEN:k].max())
+    rl = float(df["Low"].iloc[k - R_LEN:k].min())
+    width = (rh - rl) / max(rl, 1e-9) * 100
+    in_sq = width <= R_MAX_RANGE * 1.35
+    avg = float(vol[k - R_VOL_LEN + 1:k + 1].mean())        # ta.sma يشمل الشمعة الحالية
+    vol_start = v >= avg * R_VOL_MULT and v > v1
+    spread = (h - l) / max(l, 1e-9) * 100
+    not_late = spread <= R_MAX_LIVE and c <= rh * 1.018
+    brk = (h > rh or c > rh) and c > o
+    if in_sq and vol_start and brk and not_late:
+        return {"c": c, "rh": rh, "rl": rl}
+    return None
+
+
+def rev_check(df, k):
+    if k < 30:
+        return None
+    o, h, l, c = (float(df[x].iloc[k]) for x in ("Open", "High", "Low", "Close"))
+    v = float(np.nan_to_num(df["Volume"].iloc[k]))
+    pc = float(df["Close"].iloc[k - 1]); po = float(df["Open"].iloc[k - 1])
+    if not (MIN_PRICE < pc < MAX_PRICE) or c <= o:
+        return None
+    top = float(df["High"].iloc[k - 24:k].max())
+    low = min(float(df["Low"].iloc[k - 3:k + 1].min()), l)
+    drop = (top - low) / top * 100
+    day_low = float(df["Low"].iloc[max(0, k - 78):k + 1].min())
+    va = max(float(np.nanmedian(df["Volume"].iloc[k - 20:k].to_numpy(float))), 1.0)
+    rg = max(h - l, 1e-9)
+    strong = (c - l) / rg >= 0.6 or (pc < po and c > po)
+    if drop >= REV_DROP and low <= day_low * 1.01 and v >= va * REV_RVOL and strong:
+        return {"c": c, "low": low, "drop": drop, "rvol": v / va}
+    return None
+
+
 def move_check(df, k):
     """أي سهم طالع MOVE_PCT% أو أكثر خلال آخر 3 شموع"""
     if k < 23:
@@ -358,8 +414,40 @@ def alert(state, t, kind, info, ts, live):
         state[t + "|liq"] = ts.tz_convert("UTC").isoformat()
 
 
-def handle(state, t, df, k, ts, live):
+def handle(state, t, df, k, ts, live, raw=None):
+    if RADAR:
+        r = radar_check(raw if raw is not None else df, k)
+        last = state.get(t + "|radar")
+        if r and (not last or ts - pd.Timestamp(last) >= pd.Timedelta(minutes=R_COOLDOWN_MIN)):
+            c = r["c"]
+            stop = c * (1 - R_STOP / 100)
+            when = ts.tz_convert(ET).strftime("%H:%M")
+            tag = "⚠️ الشمعة للحين مفتوحة" if live else "شمعة مقفلة"
+            send(f"🎯 رادار: بداية شمعة انطلاق {t}\n"
+                 f"دخول: {fmt(c)}\n"
+                 f"هدف1: {fmt(c * 1.02)} | هدف2: {fmt(c * 1.04)}\n"
+                 f"وقف: {fmt(stop)}\n"
+                 f"سقف التجميع: {fmt(r['rh'])}\n"
+                 f"{tag} {when} نيويورك\n{chart(t)}")
+            state[t + "|radar"] = ts.tz_convert("UTC").isoformat()
+            state[t + "|pos"] = {"stop": float(stop), "ts": ts.tz_convert("UTC").isoformat()}
+            return 1
     kind, info = check(df, k)
+    if REV and kind in (None, "liq"):
+        r = rev_check(df, k)
+        if r and cool_ok(state, t + "|rev", ts):
+            c = r["c"]; stop = r["low"] * 0.995; risk = max(c - stop, c * 0.02)
+            when = ts.tz_convert(ET).strftime("%H:%M")
+            tag = "⚠️ الشمعة للحين مفتوحة" if live else "شمعة مقفلة"
+            send(f"🔄 ارتداد {t}\n"
+                 f"السعر: {fmt(c)}  (نزل {r['drop']:.0f}% ثم طلب قوي)\n"
+                 f"الفوليوم: {r['rvol']:.0f}x المتوسط\n"
+                 f"ه1: {fmt(c + risk)} | ه2: {fmt(c + 2 * risk)}\n"
+                 f"وقف: {fmt(c - risk)}\n"
+                 f"{tag} {when} نيويورك\n{chart(t)}")
+            state[t + "|rev"] = ts.tz_convert("UTC").isoformat()
+            state[t + "|pos"] = {"stop": float(c - risk), "ts": ts.tz_convert("UTC").isoformat()}
+            return 1
     if kind == "boom" and cool_ok(state, t + "|boom", ts):
         alert(state, t, "boom", info, ts, live)
         return 1
@@ -462,7 +550,7 @@ def live_scan():
         frac = max(0.2, min(1.0, (now - df.index[-1]) / BAR))
         dfx = df.copy()
         dfx.iloc[-1, dfx.columns.get_loc("Volume")] = float(np.nan_to_num(df["Volume"].iloc[-1])) / frac
-        sent += handle(state, t, dfx, len(dfx) - 1, df.index[-1], True)
+        sent += handle(state, t, dfx, len(dfx) - 1, df.index[-1], True, raw=df)
     if sent:
         save_state(state)
     print(f"{now:%H:%M} UTC  live {len(hot)}  sent {sent}")
@@ -472,7 +560,7 @@ def main():
     args = sys.argv[1:]
     if "--test" in args or (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
                             and os.environ.get("GITHUB_ACTOR") != "github-actions[bot]"):
-        send("✅ بوت السيولة والانفجار شغّال\n🚀 تحرّك | 💧 سيولة | 📦 نهاية تجميع | 🔥 انفجار | 🔴 خروج")
+        send("✅ بوت السيولة والانفجار شغّال\n🎯 رادار | 🔄 ارتداد | 🚀 تحرّك | 💧 سيولة | 📦 نهاية تجميع | 🔥 انفجار | 🔴 خروج")
         if "--test" in args:
             return
     if "--loop" in args:
