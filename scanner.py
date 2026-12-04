@@ -32,7 +32,17 @@ EXT = 3.0         # Max ATR from EMA20
 SEND_EXIT = True  # خلها False إذا ما تبغى تنبيه الخروج
 EARLY = True        # ⚡ دخول مبكر (شروط أخف، بدون شرط المتوسطات)
 EARLY_VM = 1.5      # فوليوم الدخول المبكر: 1.5 ضعف المتوسط
-EARLY_COOLDOWN = 60 # دقائق: ما يكرر المبكر لنفس السهم خلال ساعة
+EARLY_COOLDOWN = 60
+SPEC = True         # 🎯 شمعة المضارب: سهم نايم (قاعدة ضيقة) وفجأة شمعة خضراء بفوليوم ضخم تكسر القاعدة
+SPEC_BASE = 12      # عدد شموع القاعدة (12 = ساعة)
+SPEC_WIDTH = 4.0    # أقصى عرض للقاعدة %
+SPEC_VM = 3.0       # فوليوم الشمعة: 3 أضعاف المتوسط
+WATCH = True        # 👀 على وشك: سهم نايم بدأ الفوليوم يصحى فيه قبل الكسر
+WATCH_VM = 2.0      # متوسط فوليوم آخر 3 شموع لازم يكون ضعف المتوسط
+WATCH_HOURS = 3     # كم ساعة يبقى السهم تحت المراقبة اللحظية
+LIVE = True         # ⚡🎯 فحص لحظي كل دقيقة للأسهم الساخنة (قبل ما تقفل الشمعة)
+LIVE_EVERY = 60     # ثواني
+HOT_MOVERS = 60     # كم سهم من أكثر الأسهم ارتفاعاً يدخل الفحص اللحظي # دقائق: ما يكرر المبكر لنفس السهم خلال ساعة
 MIN_STOP_PCT = 1.5  # تجاهل الأسهم البطيئة: لازم مسافة الوقف 1.5% من السعر على الأقل
 
 # ===== البحث عن الأسهم =====
@@ -149,6 +159,18 @@ def engine(df):
     c4 = (o - pe20) <= EXT * pa
     c5 = gt(r, 55) & gt(RSI_MAX, r)
     en = c1 & c2 & c3 & c4 & c5 & sq
+    bh = np.r_[np.nan, pd.Series(h).rolling(SPEC_BASE).max().to_numpy()[:-1]]
+    bl = np.r_[np.nan, pd.Series(l).rolling(SPEC_BASE).min().to_numpy()[:-1]]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        width = (bh - bl) / bl * 100
+    spec = ((c > o) & gt(c, bh) & gt(SPEC_WIDTH, width) & gt(v, np.maximum(va, 1) * SPEC_VM)
+            & ((c - l) / rg >= 0.6))
+    va_prev = np.r_[np.full(3, np.nan), va[:-3]]
+    v3 = pd.Series(v).rolling(3).mean().to_numpy()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pos = (c - bl) / (bh - bl)
+    watch = (gt(SPEC_WIDTH, width) & gt(v3, np.maximum(va_prev, 1) * WATCH_VM)
+             & (pos >= 0.6) & ~gt(c, bh))
     early = (gt(c, hh) & gt(v, va * EARLY_VM) & (rg > pa) & ((c - l) / rg >= 0.6)
              & gt(c, e20) & gt(RSI_MAX, r))
 
@@ -185,7 +207,7 @@ def engine(df):
             ep, rk = c[i], a[i] * TM
             tr = c[i] - rk
         TR[i], EP[i], RK[i] = tr, ep, rk
-    return L, X, TR, EP, RK, c, early, a, e20
+    return L, X, TR, EP, RK, c, early, a, e20, spec, bl, watch, bh
 
 
 # ===== تيليجرام =====
@@ -332,13 +354,18 @@ def screen_movers():
     for field in ("percentchange", "dayvolume"):
         try:
             res = yf.screen(q, sortField=field, sortAsc=False, size=250)
-            for row in res.get("quotes", []):
-                sym = row.get("symbol")
-                if sym and sym not in out:
+            rows = [r.get("symbol") for r in res.get("quotes", []) if r.get("symbol")]
+            if field == "percentchange":
+                _HOT["movers"] = rows[:HOT_MOVERS]
+            for sym in rows:
+                if sym not in out:
                     out.append(sym)
         except Exception as e:
             print("movers error:", e)
     return out
+
+
+_HOT = {"movers": []}
 
 
 _UNIVERSE = {"t": 0, "list": []}
@@ -379,6 +406,33 @@ def download(tickers):
     return frames
 
 
+STAGE_HOURS = 6   # المراحل تبدأ من جديد بعد 6 ساعات أو بعد الخروج
+STAGE_NAME = {1: "👀 على وشك", 2: "🎯 المضارب يدخل الحين", 3: "🎯 شمعة المضارب",
+              4: "⚡ دخول مبكر", 5: "✅ تأكيد الحركة"}
+
+
+def stage_ok(state, t, n, ts):
+    """ما يرسل إشارة أقل من أو تساوي آخر مرحلة وصلها السهم"""
+    cur = state.get(t + "|stage")
+    if not cur:
+        return True
+    if ts - pd.Timestamp(cur[1]) > pd.Timedelta(hours=STAGE_HOURS):
+        return True
+    return n > cur[0]
+
+
+def set_stage(state, t, n, ts):
+    state[t + "|stage"] = [n, ts.tz_convert("UTC").isoformat()]
+
+
+def stage_msg(n, t, price, t1, t2, stop, tail, note=""):
+    return (f"{STAGE_NAME[n]} {t}  ({n}/5)\n"
+            f"السعر: {fmt(price)}\n"
+            f"ه1: {fmt(t1)}\n"
+            f"ه2: {fmt(t2)}\n"
+            f"وقف: {fmt(stop)}\n{note}{tail}")
+
+
 def scan():
     now = dt.datetime.now(dt.timezone.utc)
     tickers = universe()
@@ -405,64 +459,140 @@ def scan():
         df, idx = df[closed], idx[closed]
         if len(df) < 60:
             continue
-        L, X, TR, EP, RK, C, E, A, E20 = engine(df)
+        L, X, TR, EP, RK, C, E, A, E20, S, BL, W, BH = engine(df)
         since = pd.Timestamp(state.get(t, default_from))
         if since.tzinfo is None:
             since = since.tz_localize("UTC")
         for i in np.where(idx > since)[0]:
             when = idx[i].tz_convert(ET).strftime("%H:%M")
             chart = f"https://www.tradingview.com/chart/?symbol={t}"
+            ts = idx[i]
+            tail = f"شمعة {when} نيويورك (5د)\n{chart}"
             before = C[i - 1] if i > 0 else C[i]
+            pos = state.get(t + "|pos")
+
+            # 🔴 خروج: بس للأسهم اللي جاك فيها دخول
+            if pos:
+                out = X[i] if pos["kind"] == "main" else (C[i] < pos["stop"] or C[i] < E20[i])
+                if out and not L[i]:
+                    if SEND_EXIT:
+                        send(f"🔴 خروج {t}\nالسعر: {fmt(C[i])}\n{tail}")
+                        sent += 1
+                    state.pop(t + "|pos", None)
+                    state.pop(t + "|stage", None)
+                    continue
+
             if not (MIN_PRICE < before < MAX_PRICE):
                 continue
-            if EARLY and E[i] and not L[i]:
-                rk = A[i] * TM
-                last_e = state.get(t + "|early")
-                cool = (last_e is None or
-                        idx[i] - pd.Timestamp(last_e) >= pd.Timedelta(minutes=EARLY_COOLDOWN))
-                if rk / C[i] * 100 >= MIN_STOP_PCT and cool:
-                    send(f"⚡ دخول مبكر {t}\n"
-                         f"السعر: {fmt(C[i])}\n"
-                         f"ه1: {fmt(C[i] + rk)}\n"
-                         f"ه2: {fmt(C[i] + 2 * rk)}\n"
-                         f"وقف: {fmt(C[i] - rk)}\n"
-                         f"شمعة {when} نيويورك (5د)\n{chart}")
-                    state[t + "|early"] = idx[i].tz_convert("UTC").isoformat()
-                    state[t + "|eopen"] = float(C[i] - rk)   # وقف الدخول المبكر
-                    sent += 1
-            elif t + "|eopen" in state and not L[i]:
-                # خروج الدخول المبكر: قفل تحت الوقف أو تحت متوسط 20
-                if C[i] < state[t + "|eopen"] or C[i] < E20[i]:
-                    if SEND_EXIT:
-                        send(f"🔴 خروج {t} (من الدخول المبكر)\nالسعر: {fmt(C[i])}\n"
-                             f"شمعة {when} نيويورك (5د)\n{chart}")
-                        sent += 1
-                    del state[t + "|eopen"]
-            if L[i] and RK[i] / C[i] * 100 < MIN_STOP_PCT:
-                continue   # سهم بطيء (حركته أقل من اللازم)
-            if L[i]:
-                send(f"🟢 دخول {t}\n"
-                     f"السعر: {fmt(C[i])}\n"
-                     f"ه1: {fmt(EP[i] + RK[i])}\n"
-                     f"ه2: {fmt(EP[i] + 2 * RK[i])}\n"
-                     f"وقف: {fmt(TR[i])}\n"
-                     f"شمعة {when} نيويورك (5د)\n{chart}")
-                state[t + "|open"] = idx[i].tz_convert("UTC").isoformat()
-                state.pop(t + "|eopen", None)
+
+            # ✅ الإشارات بالترتيب الثابت: 👀1 → 🎯2/3 → ⚡4 → 🟢5
+            if L[i] and RK[i] / C[i] * 100 >= MIN_STOP_PCT and stage_ok(state, t, 5, ts):
+                send(stage_msg(5, t, C[i], EP[i] + RK[i], EP[i] + 2 * RK[i], TR[i], tail,
+                               "داخل؟ كمّل وارفع وقفك | مو داخل؟ لا تلحق السعر\n"))
+                state[t + "|pos"] = {"kind": "main", "stop": float(TR[i])}
+                set_stage(state, t, 5, ts)
                 sent += 1
-            elif X[i] and t + "|open" in state:
-                del state[t + "|open"]
-                if not SEND_EXIT:
-                    continue
-                send(f"🔴 خروج {t}\nالسعر: {fmt(C[i])}\n"
-                     f"شمعة {when} نيويورك (5د)\n{chart}")
+            elif EARLY and E[i] and stage_ok(state, t, 4, ts):
+                rk = A[i] * TM
+                if rk / C[i] * 100 >= MIN_STOP_PCT:
+                    send(stage_msg(4, t, C[i], C[i] + rk, C[i] + 2 * rk, C[i] - rk, tail))
+                    if not pos:
+                        state[t + "|pos"] = {"kind": "early", "stop": float(C[i] - rk)}
+                    set_stage(state, t, 4, ts)
+                    sent += 1
+            elif SPEC and S[i] and stage_ok(state, t, 3, ts):
+                risk = C[i] - BL[i]
+                if risk > 0 and risk / C[i] * 100 >= MIN_STOP_PCT:
+                    send(stage_msg(3, t, C[i], C[i] + risk, C[i] + 2 * risk, BL[i], tail))
+                    if not pos:
+                        state[t + "|pos"] = {"kind": "spec", "stop": float(BL[i])}
+                    set_stage(state, t, 3, ts)
+                    sent += 1
+            elif WATCH and W[i] and stage_ok(state, t, 1, ts):
+                send(f"👀 على وشك {t}  (1/5)\n"
+                     f"السعر: {fmt(C[i])}\n"
+                     f"الفوليوم بدأ يصحى والسهم عند سقف القاعدة\n"
+                     f"الكسر فوق: {fmt(BH[i])}\n"
+                     f"وقف لو دخلت: {fmt(BL[i])}\n{tail}")
+                state[t + "|watch"] = ts.tz_convert("UTC").isoformat()
+                set_stage(state, t, 1, ts)
                 sent += 1
         state[t] = idx[-1].tz_convert("UTC").isoformat()
     cutoff = (now - dt.timedelta(days=3)).isoformat()
-    state = {k: v for k, v in state.items()
-             if not isinstance(v, str) or v >= cutoff}
+    def keep(k, v):
+        if isinstance(v, str):
+            return v >= cutoff
+        if isinstance(v, list):
+            return v[1] >= cutoff
+        if k.endswith("|pos"):
+            st = state.get(k.split("|")[0] + "|stage")
+            return bool(st) and st[1] >= cutoff
+        return True
+    state = {k: v for k, v in state.items() if keep(k, v)}
     save_state(state)
     print(f"{now:%H:%M} UTC  فحص {len(tickers)} سهم  أرسل {sent} تنبيه")
+
+
+def hot_list(state, now):
+    hot = list(_HOT["movers"])
+    for k, v in state.items():
+        if k.endswith("|watch") and isinstance(v, str):
+            if now - pd.Timestamp(v) <= pd.Timedelta(hours=WATCH_HOURS):
+                t = k.split("|")[0]
+                if t not in hot:
+                    hot.append(t)
+    return hot
+
+
+def live_scan():
+    """فحص لحظي للشمعة اللي للحين ما قفلت، للأسهم الساخنة بس"""
+    now = pd.Timestamp.now(tz="UTC")
+    state = load_state()
+    hot = hot_list(state, now)
+    if not hot:
+        return
+    data = download(hot)
+    sent = 0
+    for t in hot:
+        if t not in data:
+            continue
+        df = data[t].dropna(subset=["Open", "High", "Low", "Close"])
+        if len(df) < 60:
+            continue
+        idx = df.index if df.index.tz is not None else df.index.tz_localize("UTC")
+        if not ((idx[-1] + BAR) > now):
+            continue                       # ما فيه شمعة مفتوحة
+        closed = df.iloc[:-1]
+        o, h, l, c = (float(df[k].iloc[-1]) for k in ("Open", "High", "Low", "Close"))
+        v = float(np.nan_to_num(df["Volume"].iloc[-1]))
+        prev_c = float(closed["Close"].iloc[-1])
+        if not (MIN_PRICE < prev_c < MAX_PRICE):
+            continue
+        bh = float(closed["High"].iloc[-SPEC_BASE:].max())
+        bl = float(closed["Low"].iloc[-SPEC_BASE:].min())
+        va = float(np.nan_to_num(closed["Volume"].iloc[-20:].mean()))
+        frac = max(0.2, min(1.0, (now - idx[-1]) / BAR))
+        width = (bh - bl) / bl * 100 if bl > 0 else 999
+        rg = max(h - l, 1e-9)
+        if not (c > o and c > bh and width < SPEC_WIDTH * 1.5
+                and v > max(va, 1) * SPEC_VM * frac and (c - l) / rg >= 0.5):
+            continue
+        if not stage_ok(state, t, 2, idx[-1]):
+            continue
+        risk = c - bl
+        if risk <= 0 or risk / c * 100 < MIN_STOP_PCT:
+            continue
+        when = idx[-1].tz_convert(ET).strftime("%H:%M")
+        chart = f"https://www.tradingview.com/chart/?symbol={t}"
+        send(stage_msg(2, t, c, c + risk, c + 2 * risk, bl, chart,
+                       f"⚠️ الشمعة للحين ما قفلت ({when} نيويورك)\n"))
+        if t + "|pos" not in state:
+            state[t + "|pos"] = {"kind": "spec", "stop": float(bl)}
+        set_stage(state, t, 2, idx[-1])
+        sent += 1
+    if sent:
+        save_state(state)
+    print(f"{now:%H:%M} UTC  live {len(hot)}  sent {sent}")
 
 
 def main():
@@ -481,11 +611,16 @@ def main():
                     scan()
                 except Exception as e:
                     print("error:", e)
-            s = time.time()
-            wait = 300 - (s % 300) + 20   # بعد إغلاق الشمعة بـ 20 ثانية
-            if end and s + wait > end:
+            nxt = time.time() // 300 * 300 + 300 + 20   # بعد إغلاق الشمعة الجاية بـ 20 ثانية
+            if end and nxt > end:
                 return
-            time.sleep(wait)
+            while LIVE and market_open(dt.datetime.now(ET)) and time.time() + LIVE_EVERY < nxt - 30:
+                time.sleep(LIVE_EVERY)
+                try:
+                    live_scan()
+                except Exception as e:
+                    print("live error:", e)
+            time.sleep(max(0, nxt - time.time()))
     if not market_open(dt.datetime.now(ET)) and os.environ.get("FORCE") != "1":
         print("holiday")
         return
