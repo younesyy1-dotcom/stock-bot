@@ -5,6 +5,7 @@
   💧 سيولة داخلة   : فوليوم الشمعة 3x متوسط السهم والسعر طالع، قبل الكسر
   🔥 بداية انفجار  : فوليوم 5x + طلوع 3% أو أكثر + كسر أعلى سعر آخر ساعة
   📦 نهاية التجميع : سهم تجمّع بهدوء 3 ساعات (شراء أكثر من بيع) وبدأ يطلع منها
+  🚀 تحرّك         : أي سهم يطلع 3% أو أكثر خلال 15 دقيقة
   🔴 خروج          : بس للأسهم اللي جاك عليها 🔥 أو 📦، لو قفلت تحت الوقف
 
 يفحص كل الأسهم كل 5 دقائق، والأسهم الساخنة كل دقيقة (قبل ما تقفل الشمعة).
@@ -39,6 +40,10 @@ ACC_BARS = 36           # 📦 طول التجميع (36 شمعة = 3 ساعات
 ACC_WIDTH = 8.0         # 📦 عرض منطقة التجميع ما يتعدى 8 أضعاف متوسط حجم الشمعة
 ACC_RATIO = 1.2         # 📦 فوليوم الشموع الخضراء أكبر من الحمراء بـ20% (شراء هادي)
 ACC_RVOL = 2.0          # 📦 فوليوم شمعة الكسر ضعف المتوسط
+MOVE = True             # 🚀 أي سهم يتحرك
+MOVE_PCT = 3.0          # 🚀 طلوع 3% أو أكثر خلال آخر 15 دقيقة (3 شموع)
+MOVE_MIN_VOL = 5_000    # 🚀 أقل فوليوم للشمعة (عشان صفقة وحدة ما تحرّك السهم)
+MOVE_AGAIN = 5.0        # 🚀 ما يعيد التنبيه لنفس السهم إلا لو طلع 5% زيادة فوق آخر تنبيه
 SEND_EXIT = True
 SEND_LIQ = True         # خلها False لو تبغى 🔥 بس
 
@@ -68,7 +73,7 @@ def fmt(x):
 def send_ntfy(text):
     title, _, body = text.partition("\n")
     msg = {"topic": NTFY, "title": title, "message": body,
-           "priority": 5 if ("🔥" in title or "🔴" in title or "📦" in title) else 3}
+           "priority": 5 if ("🔥" in title or "🔴" in title or "📦" in title or "🚀" in title) else 3}
     if "https://" in body:
         url = body.rsplit("\n", 1)[-1].strip()
         msg["click"] = url
@@ -289,6 +294,25 @@ def check(df, k):
     return None, info
 
 
+def move_check(df, k):
+    """أي سهم طالع MOVE_PCT% أو أكثر خلال آخر 3 شموع"""
+    if k < 23:
+        return None
+    c = float(df["Close"].iloc[k])
+    v = float(np.nan_to_num(df["Volume"].iloc[k]))
+    base = float(df["Close"].iloc[k - 3])
+    pc = float(df["Close"].iloc[k - 1])
+    if base <= 0 or not (MIN_PRICE < pc < MAX_PRICE) or v < MOVE_MIN_VOL:
+        return None
+    if c < float(df["Open"].iloc[k]) and c < pc:
+        return None                     # الشمعة الحالية نازلة
+    pct = (c - base) / base * 100
+    if pct < MOVE_PCT:
+        return None
+    va = max(float(np.nanmedian(df["Volume"].iloc[k - 20:k].to_numpy(float))), 1.0)
+    return {"c": c, "base": base, "pct": pct, "rvol": v / va}
+
+
 def cool_ok(state, key, ts):
     last = state.get(key)
     return not last or ts - pd.Timestamp(last) >= pd.Timedelta(hours=COOLDOWN_H)
@@ -342,6 +366,20 @@ def handle(state, t, df, k, ts, live):
     if kind == "acc" and cool_ok(state, t + "|acc", ts) and cool_ok(state, t + "|boom", ts):
         alert(state, t, "acc", info, ts, live)
         return 1
+    if MOVE and kind in (None, "liq"):
+        m = move_check(df, k)
+        if m:
+            last = state.get(t + "|move")
+            if not last or m["c"] >= last[0] * (1 + MOVE_AGAIN / 100) \
+                    or ts - pd.Timestamp(last[1]) >= pd.Timedelta(hours=COOLDOWN_H):
+                when = ts.tz_convert(ET).strftime("%H:%M")
+                tag = "⚠️ الشمعة للحين مفتوحة" if live else "شمعة مقفلة"
+                send(f"🚀 تحرّك {t}  +{m['pct']:.1f}% في 15 دقيقة\n"
+                     f"السعر: {fmt(m['c'])}  (كان {fmt(m['base'])})\n"
+                     f"الفوليوم: {m['rvol']:.1f}x المتوسط\n"
+                     f"{tag} {when} نيويورك\n{chart(t)}")
+                state[t + "|move"] = [float(m["c"]), ts.tz_convert("UTC").isoformat()]
+                return 1
     if kind == "liq" and SEND_LIQ and cool_ok(state, t + "|liq", ts) \
             and cool_ok(state, t + "|boom", ts):
         alert(state, t, "liq", info, ts, live)
@@ -396,7 +434,8 @@ def scan():
         state[t] = df.index[-1].tz_convert("UTC").isoformat()
     cutoff = (now - pd.Timedelta(days=3)).isoformat()
     state = {k: v for k, v in state.items()
-             if (v >= cutoff if isinstance(v, str) else v.get("ts", "") >= cutoff)}
+             if (v >= cutoff if isinstance(v, str) else
+                 v[1] >= cutoff if isinstance(v, list) else v.get("ts", "") >= cutoff)}
     save_state(state)
     print(f"{now:%H:%M} UTC  scanned {len(tickers)}  sent {sent}")
 
@@ -433,7 +472,7 @@ def main():
     args = sys.argv[1:]
     if "--test" in args or (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
                             and os.environ.get("GITHUB_ACTOR") != "github-actions[bot]"):
-        send("✅ بوت السيولة والانفجار شغّال\n💧 سيولة | 📦 نهاية تجميع | 🔥 انفجار | 🔴 خروج")
+        send("✅ بوت السيولة والانفجار شغّال\n🚀 تحرّك | 💧 سيولة | 📦 نهاية تجميع | 🔥 انفجار | 🔴 خروج")
         if "--test" in args:
             return
     if "--loop" in args:
